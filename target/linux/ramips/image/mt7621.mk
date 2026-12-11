@@ -2617,6 +2617,22 @@ define Device/sim_simax1800t
 endef
 TARGET_DEVICES += sim_simax1800t
 
+define Device/smawave_stx1090
+  $(Device/nand)
+  DEVICE_VENDOR := Smawave
+  DEVICE_MODEL := STX1090
+  DEVICE_VARIANT := CUIoT-5GCPE-6
+  KERNEL_SIZE := 5120k
+  IMAGE_SIZE := 36864k
+  IMAGES := kernel.bin rootfs.bin
+  IMAGE/kernel.bin := append-kernel | check-size $$(KERNEL_SIZE)
+  IMAGE/rootfs.bin := append-ubi | check-size
+  DEVICE_PACKAGES := kmod-mt7603 kmod-mt7615e kmod-mt7663-firmware-ap \
+	kmod-usb3 kmod-usb-net-cdc-ncm kmod-usb-serial \
+	kmod-usb-serial-option kmod-usb-serial-wwan -uboot-envtools
+endef
+TARGET_DEVICES += smawave_stx1090
+
 define Device/snr_snr-cpe-me1
   $(Device/dsa-migration)
   $(Device/uimage-lzma-loader)

@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+
+#include "mt7621.dtsi"
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+
+/ {
+	compatible = "smawave,stx1090", "mediatek,mt7621-soc";
+	model = "Smawave STX1090 (CUIoT-5GCPE-6)";
+
+	chosen {
+		/*
+		 * Mainline numbers the UART-lite console as ttyS0. The stock
+		 * 3.10 kernel called that same port ttyS1. Baud is 57600.
+		 * Bootloader cmdline is ignored (CONFIG_MIPS_CMDLINE_FROM_DTB).
+		 * This unit's U-Boot currently loads slot 1, so the root is ubi1.
+		 */
+		bootargs = "console=ttyS0,57600 ubi.mtd=ubi1 rootfstype=squashfs";
+	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		/*
+		 * Stock userspace starts "btnd reset 18". Polarity is not
+		 * confirmed; active-low matches the usual MT7621 reset.
+		 */
+		reset {
+			label = "reset";
+			gpios = <&gpio 18 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+		};
+	};
+};
+
+&nand {
+	status = "okay";
+
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		/*
+		 * Offsets are inferred by packing the stock mtd table from 0.
+		 * The running 3.10 kernel did not export partition offsets.
+		 * Do not flash from this map until a dump or U-Boot printout
+		 * confirms it.
+		 */
+		partition@0 {
+			label = "Bootloader";
+			reg = <0x0 0x80000>;
+			read-only;
+		};
+
+		partition@80000 {
+			label = "Config";
+			reg = <0x80000 0x80000>;
+			read-only;
+		};
+
+		factory: partition@100000 {
+			label = "Factory";
+			reg = <0x100000 0x100000>;
+			read-only;
+
+			nvmem-layout {
+				compatible = "fixed-layout";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				/* First bytes on the collected unit: 03 76 .. MAC at +4. */
+				eeprom_factory_0: eeprom@0 {
+					reg = <0x0 0x400>;
+				};
+
+				/*
+				 * Conventional second-radio offset. Not confirmed
+				 * from a Factory dump on this board.
+				 */
+				eeprom_factory_8000: eeprom@8000 {
+					reg = <0x8000 0x4da8>;
+				};
+
+				macaddr_factory_4: macaddr@4 {
+					reg = <0x4 0x6>;
+				};
+			};
+		};
+
+		partition@200000 {
+			label = "inventory";
+			reg = <0x200000 0x100000>;
+			read-only;
+		};
+
+		partition@300000 {
+			label = "customer";
+			reg = <0x300000 0x100000>;
+			read-only;
+		};
+
+		partition@400000 {
+			label = "zone";
+			reg = <0x400000 0x100000>;
+			read-only;
+		};
+
+		partition@500000 {
+			label = "reserved0";
+			reg = <0x500000 0x500000>;
+			read-only;
+		};
+
+		partition@a00000 {
+			label = "kernel0";
+			reg = <0xa00000 0x500000>;
+		};
+
+		partition@f00000 {
+			label = "kernel1";
+			reg = <0xf00000 0x500000>;
+		};
+
+		partition@1400000 {
+			label = "ubi0";
+			reg = <0x1400000 0x2400000>;
+		};
+
+		partition@3800000 {
+			label = "ubi1";
+			reg = <0x3800000 0x2400000>;
+		};
+
+		partition@5c00000 {
+			label = "reserved1";
+			reg = <0x5c00000 0xa00000>;
+			read-only;
+		};
+
+		partition@6600000 {
+			label = "reserved2";
+			reg = <0x6600000 0xf00000>;
+			read-only;
+		};
+	};
+};
+
+&switch0 {
+	ports {
+		/* RJ45-to-port map is unknown. All PHYs are LAN, no WAN. */
+		port@0 {
+			status = "okay";
+			label = "lan1";
+		};
+
+		port@1 {
+			status = "okay";
+			label = "lan2";
+		};
+
+		port@2 {
+			status = "okay";
+			label = "lan3";
+		};
+
+		port@3 {
+			status = "okay";
+			label = "lan4";
+		};
+
+		port@4 {
+			status = "okay";
+			label = "lan5";
+		};
+	};
+};
+
+&pcie {
+	status = "okay";
+};
+
+&pcie0 {
+	wifi@0,0 {
+		compatible = "mediatek,mt76";
+		reg = <0x0000 0 0 0 0>;
+		nvmem-cells = <&eeprom_factory_0>;
+		nvmem-cell-names = "eeprom";
+		ieee80211-freq-limit = <2400000 2500000>;
+	};
+};
+
+&pcie1 {
+	wifi@0,0 {
+		compatible = "mediatek,mt76";
+		reg = <0x0000 0 0 0 0>;
+		nvmem-cells = <&eeprom_factory_8000>;
+		nvmem-cell-names = "eeprom";
+		ieee80211-freq-limit = <5000000 6000000>;
+	};
+};
+
+&xhci {
+	status = "okay";
+};

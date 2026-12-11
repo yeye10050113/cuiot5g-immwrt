@@ -217,6 +217,12 @@ platform_do_upgrade() {
 		zyxel_mstc_upgrade_prepare
 		nand_do_upgrade "$1"
 		;;
+	smawave,stx1090)
+		echo "Smawave STX1090: sysupgrade is disabled."
+		echo "kernel.bin is the 5 MiB slot image; rootfs.bin is the 36 MiB UBI."
+		echo "This tree has not been flashed. Do not write the running CPE from here."
+		exit 1
+		;;
 	*)
 		default_do_upgrade "$1"
 		;;

@@ -185,6 +185,9 @@ ramips_setup_interfaces()
 	ruijie,rg-ew1200g-pro-v1.1)
 		ucidef_set_interfaces_lan_wan "lan3 lan2 lan1" "wan"
 		;;
+	smawave,stx1090)
+		ucidef_set_interface_lan "lan1 lan2 lan3 lan4 lan5"
+		;;
 	*)
 		ucidef_set_interfaces_lan_wan "lan1 lan2 lan3 lan4" "wan"
 		;;
@@ -349,6 +352,10 @@ ramips_setup_macs()
 		;;
 	yuncore,ax820)
 		label_mac=$(mtd_get_mac_binary Factory 0x4)
+		;;
+	smawave,stx1090)
+		label_mac=$(mtd_get_mac_binary Factory 0x4)
+		lan_mac=$(macaddr_add "$label_mac" -5)
 		;;
 	esac
 
