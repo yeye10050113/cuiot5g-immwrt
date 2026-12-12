@@ -1,0 +1,13 @@
+. /lib/functions.sh
+
+# Bootstrap's uci-defaults runs after Argon's and would put the default
+# theme back. This runs later and keeps Argon on the STX1090 only.
+[ "$(board_name)" = "smawave,stx1090" ] || exit 0
+
+uci -q batch <<'EOF'
+set luci.themes.Argon=/luci-static/argon
+set luci.main.mediaurlbase=/luci-static/argon
+commit luci
+EOF
+
+exit 0

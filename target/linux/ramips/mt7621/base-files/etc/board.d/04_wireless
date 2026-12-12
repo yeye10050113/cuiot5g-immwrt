@@ -1,0 +1,17 @@
+. /lib/functions/uci-defaults.sh
+
+board_config_update
+
+case "$(board_name)" in
+smawave,stx1090)
+	# The default SSID is ImmortalWrt. A country is required or the
+	# 5 GHz SSID in these defaults is ignored and falls back to that.
+	ucidef_set_country CN
+	ucidef_set_wireless 2g 'ImmortalWrt-2.4G'
+	ucidef_set_wireless 5g 'ImmortalWrt-5G'
+	;;
+esac
+
+board_config_flush
+
+exit 0

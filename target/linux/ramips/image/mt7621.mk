@@ -2658,7 +2658,8 @@ define Device/smawave_stx1090
   IMAGE/rootfs.bin := append-stx1090-ubi | check-size
   DEVICE_PACKAGES := kmod-mt7603 kmod-mt7615e kmod-mt7663-firmware-ap \
 	kmod-usb3 kmod-usb-net-cdc-ncm kmod-usb-serial \
-	kmod-usb-serial-option kmod-usb-serial-wwan -uboot-envtools
+	kmod-usb-serial-option kmod-usb-serial-wwan luci-theme-argon \
+	-uboot-envtools
 endef
 TARGET_DEVICES += smawave_stx1090
 
