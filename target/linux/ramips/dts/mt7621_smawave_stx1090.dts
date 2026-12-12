@@ -14,9 +14,10 @@
 		 * Mainline numbers the UART-lite console as ttyS0. The stock
 		 * 3.10 kernel called that same port ttyS1. Baud is 57600.
 		 * Bootloader cmdline is ignored (CONFIG_MIPS_CMDLINE_FROM_DTB).
-		 * This unit's U-Boot currently loads slot 1, so the root is ubi1.
+		 * This image is for slot A: linux0 plus the aligned rootfs in ubi0.
+		 * Slot B (kernel1 + ubi1) is left unchanged.
 		 */
-		bootargs = "console=ttyS0,57600 ubi.mtd=ubi1 rootfstype=squashfs";
+		bootargs = "console=ttyS0,57600 ubi.mtd=ubi0 rootfstype=squashfs";
 	};
 
 	keys {
