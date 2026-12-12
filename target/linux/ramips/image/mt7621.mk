@@ -2617,6 +2617,23 @@ define Device/sim_simax1800t
 endef
 TARGET_DEVICES += sim_simax1800t
 
+# Stock rootfs is a static UBI volume of 11534340 bytes. That length is
+# 4 bytes past a 512-byte sector (a jffs2 EOF mark after the pad). ubiblock
+# drops the tail, then squashfs rejects the image. Pad to a whole sector
+# and keep the volume static, with no EOF mark.
+define Build/append-stx1090-ubi
+	sh $(TOPDIR)/scripts/ubinize-image.sh \
+		--rootfs $(IMAGE_ROOTFS) \
+		--static-squashfs 512 \
+		$@.tmp \
+		-p $(BLOCKSIZE:%k=%KiB) -m $(PAGESIZE) \
+		$(if $(SUBPAGESIZE),-s $(SUBPAGESIZE)) \
+		$(if $(VID_HDR_OFFSET),-O $(VID_HDR_OFFSET)) \
+		$(UBINIZE_OPTS)
+	cat $@.tmp >> $@
+	rm $@.tmp
+endef
+
 define Device/smawave_stx1090
   $(Device/nand)
   DEVICE_VENDOR := Smawave
@@ -2626,7 +2643,7 @@ define Device/smawave_stx1090
   IMAGE_SIZE := 36864k
   IMAGES := kernel.bin rootfs.bin
   IMAGE/kernel.bin := append-kernel | check-size $$(KERNEL_SIZE)
-  IMAGE/rootfs.bin := append-ubi | check-size
+  IMAGE/rootfs.bin := append-stx1090-ubi | check-size
   DEVICE_PACKAGES := kmod-mt7603 kmod-mt7615e kmod-mt7663-firmware-ap \
 	kmod-usb3 kmod-usb-net-cdc-ncm kmod-usb-serial \
 	kmod-usb-serial-option kmod-usb-serial-wwan -uboot-envtools
