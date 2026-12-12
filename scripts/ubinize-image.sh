@@ -138,6 +138,9 @@ while [ "$1" ]; do
 		# Pad the squashfs and put it in a static volume so ubiblock's
 		# used_bytes is a multiple of this alignment. No jffs2 EOF mark:
 		# those 4 bytes are what leave stock data_bytes % 512 == 4.
+		# 512 is not enough for squashfs: its device-block I/O rounds up
+		# to 1024, so the volume must extend at least that far past
+		# bytes_used. Callers that need a spare LEB pad the file first.
 		squashfs_align="$2"
 		rootfs_static=1
 		shift

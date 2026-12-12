@@ -2617,21 +2617,33 @@ define Device/sim_simax1800t
 endef
 TARGET_DEVICES += sim_simax1800t
 
-# Stock rootfs is a static UBI volume of 11534340 bytes. That length is
-# 4 bytes past a 512-byte sector (a jffs2 EOF mark after the pad). ubiblock
-# drops the tail, then squashfs rejects the image. Pad to a whole sector
-# and keep the volume static, with no EOF mark.
+# Static ubiblock size is the padded file length. Squashfs reads the id
+# index with I/O rounded up to a 1024-byte device block, so a 512-byte pad
+# still ends 512 bytes short of that read and the block layer returns EIO.
+# Pad to a whole LEB past that rounding, then one extra LEB, so bytes_used
+# is not on the last PEB. The 36 MiB slot (288 PEBs) has one factory bad
+# PEB; UBI also reserves the chip-wide bad-block limit. No jffs2 EOF mark.
+# LEB = 128KiB erase block minus 2*2KiB (VID header, then data).
 define Build/append-stx1090-ubi
+	set -e; \
+	rm -rf $@.stx; \
+	mkdir -p $@.stx; \
+	cp $(IMAGE_ROOTFS) $@.stx/root.squashfs; \
+	leb=126976; \
+	sz=$$(stat -c%s $@.stx/root.squashfs); \
+	need=$$(( (sz + 1023) / 1024 * 1024 )); \
+	need=$$(( (need + leb - 1) / leb * leb + leb )); \
+	truncate -s $$need $@.stx/root.squashfs; \
 	sh $(TOPDIR)/scripts/ubinize-image.sh \
-		--rootfs $(IMAGE_ROOTFS) \
-		--static-squashfs 512 \
+		--rootfs $@.stx/root.squashfs \
+		--static-squashfs 1024 \
 		$@.tmp \
 		-p $(BLOCKSIZE:%k=%KiB) -m $(PAGESIZE) \
 		$(if $(SUBPAGESIZE),-s $(SUBPAGESIZE)) \
 		$(if $(VID_HDR_OFFSET),-O $(VID_HDR_OFFSET)) \
-		$(UBINIZE_OPTS)
-	cat $@.tmp >> $@
-	rm $@.tmp
+		$(UBINIZE_OPTS); \
+	cat $@.tmp >> $@; \
+	rm -rf $@.tmp $@.stx
 endef
 
 define Device/smawave_stx1090
