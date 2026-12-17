@@ -1,0 +1,15 @@
+#!/bin/sh /etc/rc.common
+# Marks a trial-booted slot as confirmed, like the stock S99fw_verify
+# ("fw_verify zone zone running"). Off by default: it only does anything
+# when /etc/stx1090-slot.autoconfirm exists (stx1090-slot autoconfirm on).
+
+START=98
+
+start() {
+	. /lib/functions.sh
+	[ "$(board_name)" = "smawave,stx1090" ] || return 0
+	[ -e /etc/stx1090-slot.autoconfirm ] || return 0
+	[ -x /usr/sbin/stx1090-slot ] || return 0
+	/usr/sbin/stx1090-slot boot-confirm 2>&1 | logger -t stx1090-slot
+	return 0
+}

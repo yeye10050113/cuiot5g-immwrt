@@ -1,0 +1,165 @@
+#!/bin/sh
+# Read-only modem/GPIO diagnostic for the STX1090. Changes nothing: no GPIO
+# writes, no AT commands, no module loads. Run as root. Output also goes to
+# /tmp/stx1090-modem-diag.txt (override with the first argument).
+#
+# Capture it twice, with the modem the same slot:
+#   1. ImmortalWrt with the FM650 fitted (modem missing from lsusb).
+#   2. ImmortalWrt with the Quectel RG501 fitted (modem present).
+# The stock firmware needs its own capture (see the notes for that).
+
+OUT="${1:-/tmp/stx1090-modem-diag.txt}"
+AW_ADDR=0x5b
+MT7621_GPIO_BASE=0x1E000600
+
+sec() {
+	printf '\n===== %s =====\n' "$*"
+}
+
+try() {
+	printf '$ %s\n' "$*"
+	"$@" 2>&1 || printf '(exit %s)\n' "$?"
+}
+
+have() {
+	command -v "$1" >/dev/null 2>&1
+}
+
+dump() {
+	sec "date / uname / cmdline"
+	date
+	uname -a
+	cat /proc/cmdline
+	[ -r /tmp/sysinfo/board_name ] && cat /tmp/sysinfo/board_name
+
+	sec "lsusb"
+	if have lsusb; then
+		try lsusb
+		try lsusb -t
+	else
+		echo "lsusb missing"
+	fi
+	sec "usb sysfs"
+	for d in /sys/bus/usb/devices/*; do
+		[ -e "$d" ] || continue
+		printf '%s vid=%s pid=%s speed=%s product=%s\n' "${d##*/}" \
+			"$(cat "$d/idVendor" 2>/dev/null)" "$(cat "$d/idProduct" 2>/dev/null)" \
+			"$(cat "$d/speed" 2>/dev/null)" "$(cat "$d/product" 2>/dev/null)"
+	done
+	sec "usb debugfs"
+	[ -d /sys/kernel/debug/usb ] || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+	try cat /sys/kernel/debug/usb/devices
+	sec "usb ports (connect state)"
+	for p in /sys/bus/usb/devices/*/port; do
+		[ -e "$p" ] && printf '%s\n' "$p"
+	done
+	ls /sys/bus/usb/devices/*/usb*-port* 2>/dev/null | head -40
+	sec "tty / net / wdm nodes"
+	ls -l /dev/ttyUSB* /dev/cdc-wdm* /dev/ttyACM* 2>&1
+	try ip -br link
+	sec "loaded USB modules"
+	lsmod 2>/dev/null | grep -Ei 'usb|xhci|ehci|ohci|option|cdc|ncm|rndis|qmi|wdm|serial'
+
+	sec "dmesg: usb / xhci / modem"
+	dmesg | grep -Ei 'usb|xhci|ehci|phy|vbus|regulator|option|cdc_|rndis|wwan|modem|ttyUSB|2cb7|2c7c|fibocom|quectel'
+	sec "dmesg: gpio / i2c / aw9523 / pinctrl / leds"
+	dmesg | grep -Ei 'gpio|i2c|aw9523|pinctrl|leds|hog'
+	sec "dmesg tail"
+	dmesg | tail -60
+
+	sec "gpio debugfs"
+	try cat /sys/kernel/debug/gpio
+	sec "gpio chips in sysfs"
+	for c in /sys/class/gpio/gpiochip*; do
+		[ -e "$c" ] || continue
+		printf '%s base=%s ngpio=%s label=%s\n' "${c##*/}" "$(cat "$c/base")" "$(cat "$c/ngpio")" "$(cat "$c/label")"
+	done
+	ls /sys/class/gpio 2>&1
+	sec "pinctrl: pinmux"
+	for f in /sys/kernel/debug/pinctrl/*/pinmux-pins /sys/kernel/debug/pinctrl/*/pinmux-functions; do
+		[ -r "$f" ] || continue
+		printf '%s\n' "$f"
+		cat "$f"
+	done
+	sec "pinctrl: pins/handles"
+	for f in /sys/kernel/debug/pinctrl/*/pinctrl-handles /sys/kernel/debug/pinctrl/*/pinconf-groups; do
+		[ -r "$f" ] || continue
+		printf '%s\n' "$f"
+		cat "$f"
+	done
+	sec "device-tree gpio-hog nodes"
+	find /proc/device-tree -name 'gpio-hog' 2>/dev/null
+	find /proc/device-tree -name 'gpio-hogs' 2>/dev/null
+	sec "regulators"
+	try cat /sys/kernel/debug/regulator/regulator_summary
+	ls /sys/class/regulator 2>&1
+
+	sec "gpiod (read only)"
+	if have gpiodetect; then
+		try gpiodetect
+		try gpioinfo
+	else
+		echo "gpiod-tools missing"
+	fi
+	sec "mt7621 gpio registers (needs devmem; not in the image by default)"
+	if have devmem; then
+		for off in 0x00 0x04 0x08 0x20 0x24 0x28; do
+			a=$((MT7621_GPIO_BASE + off))
+			printf '0x%08X ' "$a"
+			devmem "$a" 32
+		done
+		printf 'sysc GPIO1_MODE 0x1E000060 '
+		devmem 0x1E000060 32
+		printf 'sysc GPIO2_MODE 0x1E000064 '
+		devmem 0x1E000064 32
+	else
+		echo "devmem missing; use gpioinfo and /sys/kernel/debug/gpio above"
+	fi
+
+	sec "aw9523 driver state"
+	ls -l /sys/bus/i2c/drivers/aw9523-pinctrl/ 2>&1
+	cat /sys/kernel/debug/devices_deferred 2>&1
+	logread 2>/dev/null | grep -Ei 'stx1090|aw9523|modem-reset' | tail -30
+	sec "usb root-port disable state"
+	for f in /sys/bus/usb/devices/usb*/*-0:1.0/usb*-port*/disable; do
+		[ -e "$f" ] && printf '%s=%s\n' "$f" "$(cat "$f")"
+	done
+	sec "i2c"
+	ls /dev/i2c-* 2>&1
+	ls -l /sys/bus/i2c/devices 2>&1
+	sec "aw9523 (i2c $AW_ADDR) registers, read only"
+	if have i2cdetect && have i2cdump; then
+		for n in /sys/bus/i2c/devices/*-005b; do
+			[ -e "$n" ] || continue
+			bus=${n##*/}
+			bus=${bus%%-*}
+			printf 'bus %s\n' "$bus"
+			printf 'regs: 00/01 input, 02/03 output, 04/05 direction (1=input), 06/07 irq-disable, 10 id, 11 GCR, 12/13 LED mode (1=gpio), 20-2f DIM\n'
+			i2cdump -y -f -r 0x00-0x13 "$bus" "$AW_ADDR" b 2>&1
+			i2cdump -y -f -r 0x20-0x2f "$bus" "$AW_ADDR" b 2>&1
+		done
+	else
+		echo "i2c-tools missing (i2cdetect/i2cdump)"
+	fi
+
+	sec "leds"
+	for l in /sys/class/leds/*; do
+		[ -e "$l" ] || continue
+		printf '%s brightness=%s trigger=%s\n' "${l##*/}" "$(cat "$l/brightness" 2>/dev/null)" "$(cat "$l/trigger" 2>/dev/null)"
+	done
+
+	sec "interrupts / iomem"
+	try cat /proc/interrupts
+	try cat /proc/iomem
+
+	sec "qmodem"
+	try ls /tmp/qmodem /var/log/qmodem
+	logread 2>/dev/null | grep -Ei 'qmodem|modem_scan|tom_modem' | tail -40
+	try uci -q show qmodem
+	try ps w
+
+	sec "end"
+}
+
+dump 2>&1 | tee "$OUT"
+printf '\nwritten: %s\n' "$OUT" >&2

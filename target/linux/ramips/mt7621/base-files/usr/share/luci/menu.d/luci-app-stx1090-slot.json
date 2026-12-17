@@ -1,0 +1,13 @@
+{
+	"admin/system/stx1090-slot": {
+		"title": "A/B 槽位切换",
+		"order": 95,
+		"action": {
+			"type": "view",
+			"path": "stx1090/slot"
+		},
+		"depends": {
+			"acl": [ "luci-app-stx1090-slot" ]
+		}
+	}
+}

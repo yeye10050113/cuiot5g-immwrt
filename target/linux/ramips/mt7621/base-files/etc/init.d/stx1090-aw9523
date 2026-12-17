@@ -1,0 +1,38 @@
+#!/bin/sh /etc/rc.common
+# Fallback for the AW9523 expander when the kernel pinctrl-aw9523 driver did
+# not probe (live boots showed "HW Reset failed: -5"). It does nothing when
+# the driver is bound.
+#
+# At boot the expander still holds the state the bootloader left, which keeps
+# the FM650 off. A soft reset releases the pins and the module enumerates.
+# Then the pins this board uses are taken: LEDs off, p0_7 (modem reset) low,
+# P0 push-pull. Unused pins stay inputs.
+
+START=12
+STOP=90
+
+start() {
+	. /lib/functions.sh
+	[ "$(board_name)" = "smawave,stx1090" ] || return 0
+	[ -r /usr/lib/stx1090/aw9523.sh ] || return 0
+	. /usr/lib/stx1090/aw9523.sh
+
+	aw_find_bus || {
+		logger -t stx1090-aw9523 "no i2c device 5b"
+		return 0
+	}
+	if aw_driver_bound; then
+		logger -t stx1090-aw9523 "kernel driver bound, no fallback"
+		return 0
+	fi
+	command -v i2cset >/dev/null 2>&1 || {
+		logger -t stx1090-aw9523 "i2c-tools missing"
+		return 1
+	}
+	if aw_fallback_init; then
+		logger -t stx1090-aw9523 "kernel driver not bound; AW9523 initialised over i2c-dev (bus $AW_BUS)"
+	else
+		logger -t stx1090-aw9523 "i2c fallback init failed on bus $AW_BUS"
+		return 1
+	fi
+}

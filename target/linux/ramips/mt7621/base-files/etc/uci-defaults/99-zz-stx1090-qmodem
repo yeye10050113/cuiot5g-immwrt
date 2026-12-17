@@ -1,0 +1,17 @@
+. /lib/functions.sh
+
+[ "$(board_name)" = "smawave,stx1090" ] || exit 0
+[ -f /etc/config/qmodem ] || exit 0
+
+# Give the module time to settle before QModem probes it. Live boots lost
+# the xHCI host during early AT probing of a freshly enumerated FM650.
+uci -q batch <<'EOT'
+set qmodem.main.hotplug_add_delay=30
+set qmodem.main.add_retry_delay=20
+set qmodem.main.add_retry_max=6
+set qmodem.main.at_timeout_fast=3
+set qmodem.main.at_probe_workers=1
+commit qmodem
+EOT
+
+exit 0

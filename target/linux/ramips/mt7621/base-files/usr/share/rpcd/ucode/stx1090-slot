@@ -1,0 +1,54 @@
+'use strict';
+
+import { popen } from 'fs';
+
+const TOOL = '/usr/sbin/stx1090-slot';
+
+function run(args) {
+	let p = popen(TOOL + ' ' + args + ' 2>&1');
+	if (!p)
+		return { rc: -1, output: 'cannot run ' + TOOL };
+	let output = p.read('all');
+	let rc = p.close();
+	return { rc, output: output ?? '' };
+}
+
+function slot_ok(s) {
+	return s == 'A' || s == 'B';
+}
+
+const methods = {
+	status: {
+		call: function() {
+			return run('status');
+		}
+	},
+
+	preview: {
+		args: { slot: 'A' },
+		call: function(req) {
+			let s = req.args?.slot;
+			if (!slot_ok(s))
+				return { rc: 1, output: 'slot must be A or B' };
+			return run('switch ' + s + ' --dry-run');
+		}
+	},
+
+	switch: {
+		args: { slot: 'A' },
+		call: function(req) {
+			let s = req.args?.slot;
+			if (!slot_ok(s))
+				return { rc: 1, output: 'slot must be A or B' };
+			return run('switch ' + s + ' --yes');
+		}
+	},
+
+	confirm: {
+		call: function() {
+			return run('confirm --yes');
+		}
+	}
+};
+
+return { 'stx1090-slot': methods };

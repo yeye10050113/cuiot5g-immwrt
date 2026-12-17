@@ -20,6 +20,78 @@
 		bootargs = "console=ttyS0,57600 ubi.mtd=ubi0 rootfstype=squashfs";
 	};
 
+	/*
+	 * Enclosure LEDs are the AW9523 at I2C 0x5b, not SoC GPIOs.
+	 * Stock names are port_index. This driver's pin number is
+	 * port * 8 + index: p0_0=0, p0_1=1, p0_2=2, p1_2=10, p1_4=12.
+	 * Writing brightness 0 on stock lit the channel. The pinctrl
+	 * driver does not program the LED-current DIM registers, so
+	 * these are GPIO_ACTIVE_LOW: class brightness 1 drives the pin
+	 * low. Other AW9523 channels are not listed here.
+	 * leds-gpio is the kmod already in the rootfs.
+	 *
+	 * Probe soft-resets the AW9523 and sets every pin to GPIO
+	 * input before leds-gpio claims the pins below. p0_7 (the
+	 * FM650 reset line, node modem-reset) is held low from that
+	 * point. No other modem control pin is known. USB (&xhci) is
+	 * left without a board vbus-supply.
+	 */
+	leds {
+		compatible = "gpio-leds";
+		pinctrl-names = "default";
+		pinctrl-0 = <&aw9523_led_pins>, <&aw9523_modem_pins>;
+
+		sim_green: sim-green {
+			label = "sim-green";
+			gpios = <&aw9523 0 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		sim_red: sim-red {
+			label = "sim-red";
+			gpios = <&aw9523 1 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		sim_blue: sim-blue {
+			label = "sim-blue";
+			gpios = <&aw9523 2 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		wifi: wifi {
+			label = "wifi";
+			gpios = <&aw9523 10 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		tel: tel {
+			label = "tel";
+			gpios = <&aw9523 12 GPIO_ACTIVE_LOW>;
+			default-state = "off";
+		};
+
+		/*
+		 * FM650 reset line. Not an enclosure LED. Stock sysfs name is
+		 * p0_7 (AW9523 pin 7). Stock reset (abnormal_detect.sh,
+		 * usb0_daemon.sh) is: echo 255, sleep 2, echo 0 on that node.
+		 * The other stock LED channels are lit at brightness 0 and
+		 * that is pin low, so brightness 0 is the pin-low idle level
+		 * and 255 is pin high for the 2 s pulse. This node is
+		 * GPIO_ACTIVE_HIGH: class brightness 1 drives the pin high
+		 * (the reset pulse), default-state off drives it low (idle,
+		 * as stock leaves it). Port 0 is open-drain in this driver,
+		 * so "high" releases the pin. Polarity was inferred from the
+		 * stock LED mapping and scripts; no live stock i2cdump or
+		 * scope measurement exists yet.
+		 */
+		modem_reset: modem-reset {
+			label = "modem-reset";
+			gpios = <&aw9523 7 GPIO_ACTIVE_HIGH>;
+			default-state = "off";
+		};
+	};
+
 	keys {
 		compatible = "gpio-keys";
 
@@ -102,10 +174,14 @@
 			read-only;
 		};
 
+		/*
+		 * Boot slot flags (RunStatus/BootStatus + checksum). Writable so that
+		 * /usr/sbin/stx1090-slot can rewrite its first erase block. That tool
+		 * is inferred from disassembly and untested on hardware.
+		 */
 		partition@400000 {
 			label = "zone";
 			reg = <0x400000 0x100000>;
-			read-only;
 		};
 
 		partition@500000 {
@@ -204,4 +280,45 @@
 
 &xhci {
 	status = "okay";
+};
+
+&i2c {
+	status = "okay";
+
+	/*
+	 * Stock /proc/iomem shows the SoC Ralink I2C block. The reset
+	 * GPIO for this expander was not identified, so it is omitted.
+	 * The driver soft-resets the chip over I2C when no reset-gpios
+	 * property is present.
+	 * output-low is intentional: pinctrl-aw9523 inverts the output
+	 * argument, so this drives the pin high and an active-low LED
+	 * stays off until leds-gpio claims it.
+	 */
+	aw9523: gpio-expander@5b {
+		compatible = "awinic,aw9523-pinctrl";
+		reg = <0x5b>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		gpio-ranges = <&aw9523 0 0 16>;
+
+		aw9523_led_pins: led-pins {
+			pins = "gpio0", "gpio1", "gpio2", "gpio10", "gpio12";
+			function = "gpio";
+			input-disable;
+			output-low;
+		};
+
+		/*
+		 * The driver leaves port 0 open-drain (GCR bit4 = 0), where
+		 * "high" only releases the pin and an external pull-down
+		 * wins: a modem-reset pulse would do nothing. drive-push-pull
+		 * sets GCR bit4 for the whole of port 0. Direction and level
+		 * come from leds-gpio (modem-reset low = module on).
+		 */
+		aw9523_modem_pins: modem-pins {
+			pins = "gpio7";
+			function = "gpio";
+			drive-push-pull;
+		};
+	};
 };

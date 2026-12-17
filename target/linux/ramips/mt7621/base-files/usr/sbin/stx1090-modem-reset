@@ -1,0 +1,54 @@
+#!/bin/sh
+# Pulse the FM650 reset line the way stock does (abnormal_detect.sh,
+# usb0_daemon.sh): AW9523 p0_7 high for 2 s, then back to idle (low).
+# p0_7 high = module off, low = module on (confirmed on hardware).
+#
+# With the kernel AW9523 driver bound this uses /sys/class/leds/modem-reset
+# (GPIO_ACTIVE_HIGH). Without it, the same pin is driven over i2c-dev.
+# The i2c path needs port 0 in push-pull (GCR bit4), which the init script
+# /etc/init.d/stx1090-aw9523 sets.
+#
+# Usage: stx1090-modem-reset [seconds]   (default 2, max 10)
+
+LED="${STX1090_RESET_LED:-/sys/class/leds/modem-reset}"
+SECS="${1:-2}"
+
+case "$SECS" in
+''|*[!0-9]*) echo "usage: stx1090-modem-reset [seconds]" >&2; exit 1 ;;
+esac
+[ "$SECS" -ge 1 ] && [ "$SECS" -le 10 ] || {
+	echo "seconds must be 1..10" >&2
+	exit 1
+}
+
+if [ "${STX1090_SKIP_BOARD:-}" != 1 ]; then
+	. /lib/functions.sh
+	[ "$(board_name)" = "smawave,stx1090" ] || {
+		echo "not an STX1090" >&2
+		exit 1
+	}
+fi
+
+AW_LIB="${STX1090_AW_LIB:-/usr/lib/stx1090/aw9523.sh}"
+# shellcheck disable=SC1090
+[ -r "$AW_LIB" ] && . "$AW_LIB"
+
+if [ -w "$LED/brightness" ]; then
+	logger -t stx1090-modem-reset "reset module (${SECS}s, sysfs)" 2>/dev/null
+	[ -w "$LED/trigger" ] && echo none > "$LED/trigger"
+	echo 1 > "$LED/brightness"
+	sleep "$SECS"
+	echo 0 > "$LED/brightness"
+	exit 0
+fi
+
+if command -v aw_available >/dev/null 2>&1 && aw_available; then
+	logger -t stx1090-modem-reset "reset module (${SECS}s, i2c)" 2>/dev/null
+	aw_set_led modem-reset 1 || exit 1
+	sleep "$SECS"
+	aw_set_led modem-reset 0
+	exit $?
+fi
+
+echo "no modem-reset LED node and no i2c fallback (kernel driver bound without the node?)" >&2
+exit 1

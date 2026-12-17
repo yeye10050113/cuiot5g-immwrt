@@ -1,3 +1,5 @@
+> **Smawave STX1090 (CUIoT-5GCPE-6) port**: see [README.stx1090.md](README.stx1090.md) for hardware, features, build and A/B flash notes.
+
 <img src="https://avatars.githubusercontent.com/u/53193414?s=200&v=4" alt="logo" width="200" height="200" align="right">
 
 # Project ImmortalWrt

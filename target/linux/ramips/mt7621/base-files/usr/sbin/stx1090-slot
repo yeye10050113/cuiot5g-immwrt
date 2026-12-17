@@ -1,0 +1,455 @@
+#!/bin/sh
+# STX1090 A/B boot slot state, kept in the "zone" partition.
+#
+#   A = kernel0 + ubi0 (ImmortalWrt)     B = kernel1 + ubi1 (stock recovery)
+#
+# EXPERIMENTAL: the zone layout and the way U-Boot and the stock fw_verify
+# use it were inferred from disassembly and from dumps. This tool has not
+# been run against the hardware. The documented fallback is the U-Boot
+# console over UART: "image active A" or "image active B", then "reset".
+#
+# Zone layout (little endian, first 0xA10 bytes of the first erase block):
+#   0x000 u32 checksum over bytes [4, 4+0xA0C): s1=sum(bytes), s2=sum(s1),
+#             both mod 65521, value (s2<<16)|s1
+#   0x004 u32 magic 0x5A4D5348 ("HSMZ")
+#   0x008 u32 RunStatus   0 confirmed, 1 trial pending, 2 trial booted and
+#             waiting to be confirmed (inferred)
+#   0x00C u32 BootStatus  0 = A, 1 = B
+#   0x010 version label of A (256 B), 0x110 version label of B (256 B)
+#
+# Only the first erase block of the zone partition is ever written, with the
+# old block backed up first and the result read back. The kernel and rootfs
+# partitions are never opened for writing.
+#
+# Usage: stx1090-slot [status]
+#        stx1090-slot switch A|B [--trial] [--force] [--yes] [--dry-run]
+#        stx1090-slot confirm [--force] [--yes] [--dry-run]
+#        stx1090-slot restore FILE [--yes]
+#        stx1090-slot autoconfirm [on|off]
+#
+
+ZONE_SIZE=2576
+ZONE_BLOCK=131072
+CRC_LEN=2572
+MAGIC=$((0x5A4D5348))
+LOCK="${STX1090_SLOT_LOCK:-/var/lock/stx1090-slot.lock}"
+BACKUP_DIR="${STX1090_SLOT_BACKUP_DIR:-/root}"
+AUTO_FLAG="${STX1090_SLOT_AUTOFLAG:-/etc/stx1090-slot.autoconfirm}"
+
+# STX1090_SLOT_TEST_DIR makes this tool use $DIR/zone.bin instead of the
+# MTD device, for offline tests.
+TEST_DIR="${STX1090_SLOT_TEST_DIR:-}"
+
+die() {
+	echo "stx1090-slot: $*" >&2
+	exit 1
+}
+
+board_ok() {
+	[ "${STX1090_SKIP_BOARD:-}" = 1 ] && return 0
+	[ -r /lib/functions.sh ] || return 1
+	. /lib/functions.sh
+	[ "$(board_name)" = "smawave,stx1090" ]
+}
+
+# Sets zone_mtd (/dev/mtdN) and zone_ro (/dev/mtdNro) by partition name.
+find_zone() {
+	local line n size erase
+
+	if [ -n "$TEST_DIR" ]; then
+		zone_mtd=$TEST_DIR/zone.bin
+		zone_ro=$TEST_DIR/zone.bin
+		[ -f "$zone_ro" ] || die "no $zone_ro"
+		return 0
+	fi
+	line=$(grep -E '"zone"$' /proc/mtd | head -n 1)
+	[ -n "$line" ] || die 'no "zone" partition in /proc/mtd'
+	n=${line%%:*}
+	n=${n#mtd}
+	case "$n" in
+	''|*[!0-9]*) die "cannot parse /proc/mtd line: $line" ;;
+	esac
+	set -- $line
+	size=$((0x$2))
+	erase=$((0x$3))
+	[ "$erase" -eq "$ZONE_BLOCK" ] || die "zone erase size is $erase, expected $ZONE_BLOCK"
+	[ "$size" -ge "$ZONE_BLOCK" ] || die "zone partition is $size bytes, expected at least $ZONE_BLOCK"
+	zone_mtd=/dev/mtd$n
+	zone_ro=/dev/mtd${n}ro
+	[ -c "$zone_ro" ] || die "$zone_ro missing"
+}
+
+# u32le FILE OFFSET
+u32le() {
+	local b
+	b=$(dd if="$1" bs=1 skip="$2" count=4 2>/dev/null |
+		hexdump -v -e '4/1 "%u "')
+	set -- $b
+	[ $# -eq 4 ] || return 1
+	echo $(($1 | ($2 << 8) | ($3 << 16) | ($4 << 24)))
+}
+
+# zone_sum FILE -> checksum (decimal) of bytes [4, 4+CRC_LEN)
+zone_sum() {
+	dd if="$1" bs=1 skip=4 count=$CRC_LEN 2>/dev/null |
+		hexdump -v -e '1/1 "%u\n"' |
+		awk 'BEGIN{s1=0;s2=0} {s1=(s1+$1)%65521; s2=(s2+s1)%65521} END{printf "%.0f\n", s2*65536+s1}'
+}
+
+# put_u32le FILE OFFSET VALUE: patch four bytes in place
+put_u32le() {
+	local o1 o2 o3 o4 v=$3
+
+	o1=$(printf '%03o' $((v & 255)))
+	o2=$(printf '%03o' $(((v >> 8) & 255)))
+	o3=$(printf '%03o' $(((v >> 16) & 255)))
+	o4=$(printf '%03o' $(((v >> 24) & 255)))
+	printf "\\$o1\\$o2\\$o3\\$o4" |
+		dd of="$1" bs=1 seek="$2" count=4 conv=notrunc 2>/dev/null
+}
+
+hex8() {
+	printf '0x%08X' "$1"
+}
+
+# Reads the block into $1 and fills z_crc z_calc z_magic z_run z_boot.
+# Returns 0 only when the size, magic and checksum are all valid.
+load_zone() {
+	local file="$1" sz
+
+	dd if="$zone_ro" of="$file" bs=$ZONE_BLOCK count=1 2>/dev/null || return 2
+	sz=$(wc -c < "$file")
+	[ "$sz" -eq "$ZONE_BLOCK" ] || return 2
+	z_crc=$(u32le "$file" 0)
+	z_magic=$(u32le "$file" 4)
+	z_run=$(u32le "$file" 8)
+	z_boot=$(u32le "$file" 12)
+	z_calc=$(zone_sum "$file")
+	zone_valid=1
+	[ "$z_magic" = "$MAGIC" ] || zone_valid=0
+	[ "$z_crc" = "$z_calc" ] || zone_valid=0
+	[ "$zone_valid" = 1 ]
+}
+
+label_at() {
+	dd if="$1" bs=1 skip="$2" count=256 2>/dev/null | tr -d '\000' | head -n 1
+}
+
+slot_name() {
+	case "$1" in
+	0) echo A ;;
+	1) echo B ;;
+	*) echo "?($1)" ;;
+	esac
+}
+
+run_name() {
+	case "$1" in
+	0) echo "0 (confirmed)" ;;
+	1) echo "1 (trial pending)" ;;
+	2) echo "2 (trial booted, not confirmed)" ;;
+	*) echo "$1 (unknown)" ;;
+	esac
+}
+
+running_slot() {
+	local cmd
+	cmd=$(cat /proc/cmdline 2>/dev/null)
+	case "$cmd" in
+	*ubi.mtd=ubi0*|*ubi.mtd=10\ *|*ubi.mtd=10) echo A ;;
+	*ubi.mtd=ubi1*|*ubi.mtd=11\ *|*ubi.mtd=11) echo B ;;
+	*) echo unknown ;;
+	esac
+}
+
+print_state() {
+	local file="$1"
+
+	echo "zone partition : $zone_mtd"
+	echo "checksum       : $(hex8 "$z_crc") (calculated $(hex8 "$z_calc")) $([ "$z_crc" = "$z_calc" ] && echo OK || echo BAD)"
+	echo "magic          : $(hex8 "$z_magic") $([ "$z_magic" = "$MAGIC" ] && echo OK || echo BAD)"
+	echo "RunStatus      : $(run_name "$z_run")"
+	echo "BootStatus     : $z_boot -> next boot slot $(slot_name "$z_boot")"
+	echo "label A        : $(label_at "$file" 16)"
+	echo "label B        : $(label_at "$file" 272)"
+	echo "running slot   : $(running_slot)"
+	if [ "$zone_valid" = 1 ]; then
+		echo "zone is valid"
+	else
+		echo "zone is NOT valid: switch, confirm and restore-from-this-block are refused"
+	fi
+}
+
+cmd_status() {
+	local tmp rc
+
+	tmp=$(mktemp /tmp/stx1090-zone.XXXXXX) || die "mktemp failed"
+	load_zone "$tmp"
+	rc=$?
+	if [ "$rc" = 2 ]; then
+		rm -f "$tmp"
+		die "cannot read $zone_ro"
+	fi
+	print_state "$tmp"
+	rm -f "$tmp"
+	[ "$rc" = 0 ]
+}
+
+confirm_prompt() {
+	local what="$1" ans
+
+	[ "$opt_yes" = 1 ] && return 0
+	if [ ! -t 0 ]; then
+		die "refusing without --yes (not a terminal)"
+	fi
+	echo "$what"
+	printf 'Type YES to write the zone block: '
+	read -r ans
+	[ "$ans" = YES ]
+}
+
+# write_block NEWFILE BACKUPFILE: erase+write only the first zone block,
+# read it back, and compare. On a mismatch try once to put the backup back.
+write_block() {
+	local new="$1" bak="$2" rb
+
+	rb=$(mktemp /tmp/stx1090-zone-rb.XXXXXX) || die "mktemp failed"
+	if [ -n "$TEST_DIR" ]; then
+		cp "$new" "$zone_mtd" || { rm -f "$rb"; return 1; }
+	else
+		# mtd erases only the blocks it writes, and the file is one block.
+		mtd -q write "$new" "$zone_mtd" || { rm -f "$rb"; return 1; }
+	fi
+	sync
+	dd if="$zone_ro" of="$rb" bs=$ZONE_BLOCK count=1 2>/dev/null
+	if cmp -s "$new" "$rb"; then
+		rm -f "$rb"
+		return 0
+	fi
+	echo "stx1090-slot: readback does not match what was written" >&2
+	echo "stx1090-slot: trying to restore $bak" >&2
+	if [ -n "$TEST_DIR" ]; then
+		cp "$bak" "$zone_mtd"
+	else
+		mtd -q write "$bak" "$zone_mtd"
+	fi
+	sync
+	dd if="$zone_ro" of="$rb" bs=$ZONE_BLOCK count=1 2>/dev/null
+	if cmp -s "$bak" "$rb"; then
+		echo "stx1090-slot: old zone restored" >&2
+	else
+		echo "stx1090-slot: RESTORE FAILED. Boot to U-Boot over UART and run: image active A (or B)" >&2
+	fi
+	rm -f "$rb"
+	return 1
+}
+
+# apply_zone NEWRUN NEWBOOT DESCRIPTION
+apply_zone() {
+	local run="$1" boot="$2" desc="$3" old new bak stamp rc
+
+	old=$(mktemp /tmp/stx1090-zone-old.XXXXXX) || die "mktemp failed"
+	new=$(mktemp /tmp/stx1090-zone-new.XXXXXX) || die "mktemp failed"
+	load_zone "$old"
+	rc=$?
+	[ "$rc" = 2 ] && { rm -f "$old" "$new"; die "cannot read $zone_ro"; }
+	if [ "$rc" != 0 ]; then
+		print_state "$old" >&2
+		rm -f "$old" "$new"
+		die "zone checksum or magic is invalid, refusing to write"
+	fi
+
+	cp "$old" "$new"
+	put_u32le "$new" 8 "$run"
+	put_u32le "$new" 12 "$boot"
+	put_u32le "$new" 0 "$(zone_sum "$new")"
+
+	if [ "$(zone_sum "$new")" != "$(u32le "$new" 0)" ] ||
+		[ "$(u32le "$new" 4)" != "$MAGIC" ] ||
+		[ "$(wc -c < "$new")" -ne "$ZONE_BLOCK" ]; then
+		rm -f "$old" "$new"
+		die "internal error: new zone block failed self-check"
+	fi
+
+	echo "current : RunStatus=$z_run BootStatus=$z_boot ($(slot_name "$z_boot"))"
+	echo "new     : RunStatus=$run BootStatus=$boot ($(slot_name "$boot")) checksum $(hex8 "$(u32le "$new" 0)")"
+	echo "action  : $desc"
+	echo "writes  : first erase block of $zone_mtd only (131072 bytes)"
+	if [ "$opt_dry" = 1 ]; then
+		echo "dry run, nothing written"
+		rm -f "$old" "$new"
+		return 0
+	fi
+	if ! confirm_prompt "This rewrites the zone block. EXPERIMENTAL: not tested on hardware."; then
+		rm -f "$old" "$new"
+		die "aborted"
+	fi
+
+	stamp=$(date +%Y%m%d-%H%M%S)
+	bak="$BACKUP_DIR/zone-backup-$stamp.bin"
+	if ! cp "$old" "$bak" 2>/dev/null; then
+		bak="/tmp/zone-backup-$stamp.bin"
+		cp "$old" "$bak" || { rm -f "$old" "$new"; die "cannot write backup"; }
+	fi
+	cmp -s "$old" "$bak" || { rm -f "$old" "$new"; die "backup verify failed"; }
+	cp "$old" "/tmp/zone-backup-$stamp.bin" 2>/dev/null
+	echo "backup  : $bak (and /tmp/zone-backup-$stamp.bin)"
+	logger -t stx1090-slot "zone write: $desc (backup $bak)" 2>/dev/null
+
+	if ! write_block "$new" "$bak"; then
+		rm -f "$old" "$new"
+		die "write failed"
+	fi
+	rm -f "$old" "$new"
+	echo "written and verified by readback"
+	cmd_status
+	return 0
+}
+
+cmd_switch() {
+	local target="$1" boot tmp rc
+
+	case "$target" in
+	A|a) boot=0 ;;
+	B|b) boot=1 ;;
+	*) die "switch needs A or B" ;;
+	esac
+	tmp=$(mktemp /tmp/stx1090-zone.XXXXXX) || die "mktemp failed"
+	load_zone "$tmp"
+	rc=$?
+	rm -f "$tmp"
+	[ "$rc" = 2 ] && die "cannot read $zone_ro"
+	[ "$rc" = 0 ] || die "zone checksum or magic is invalid, refusing"
+	if [ "$z_run" != 0 ] && [ "$opt_force" != 1 ]; then
+		die "RunStatus is $z_run (trial pending). Run 'stx1090-slot confirm' after booting, or use --force"
+	fi
+	if [ "$z_boot" = "$boot" ] && [ "$z_run" = 0 ]; then
+		echo "BootStatus is already $target and RunStatus is 0. Nothing to do."
+		return 0
+	fi
+	if [ "$opt_trial" = 1 ]; then
+		apply_zone 1 "$boot" "trial switch to $target (RunStatus=1, like stock 'fw_verify zone zone testing')"
+	else
+		apply_zone 0 "$boot" "make $target the boot slot (RunStatus=0, like U-Boot 'image active')"
+	fi
+}
+
+cmd_confirm() {
+	local tmp rc run
+
+	tmp=$(mktemp /tmp/stx1090-zone.XXXXXX) || die "mktemp failed"
+	load_zone "$tmp"
+	rc=$?
+	rm -f "$tmp"
+	[ "$rc" = 2 ] && die "cannot read $zone_ro"
+	[ "$rc" = 0 ] || die "zone checksum or magic is invalid, refusing"
+	run=$(running_slot)
+	case "$z_run" in
+	0)
+		echo "RunStatus is 0, nothing to confirm."
+		return 0
+		;;
+	2) ;;
+	*)
+		[ "$opt_force" = 1 ] || die "RunStatus is $z_run. Stock only confirms 2. Use --force to clear it"
+		;;
+	esac
+	if [ "$run" != unknown ] && [ "$run" != "$(slot_name "$z_boot")" ] && [ "$opt_force" != 1 ]; then
+		die "running slot $run is not the BootStatus slot $(slot_name "$z_boot"), refusing without --force"
+	fi
+	apply_zone 0 "$z_boot" "confirm slot $(slot_name "$z_boot") (RunStatus -> 0, like stock 'fw_verify zone zone running')"
+}
+
+cmd_restore() {
+	local file="$1" tmp rc calc magic crc
+
+	[ -f "$file" ] || die "no such file: $file"
+	[ "$(wc -c < "$file")" -eq "$ZONE_BLOCK" ] || die "$file is not $ZONE_BLOCK bytes"
+	crc=$(u32le "$file" 0)
+	magic=$(u32le "$file" 4)
+	calc=$(zone_sum "$file")
+	[ "$magic" = "$MAGIC" ] || die "$file: bad magic"
+	[ "$crc" = "$calc" ] || die "$file: bad checksum"
+	tmp=$(mktemp /tmp/stx1090-zone.XXXXXX) || die "mktemp failed"
+	load_zone "$tmp"
+	rc=$?
+	rm -f "$tmp"
+	[ "$rc" = 2 ] && die "cannot read $zone_ro"
+	echo "restore : $file (RunStatus=$(u32le "$file" 8) BootStatus=$(u32le "$file" 12))"
+	[ "$opt_yes" = 1 ] || confirm_prompt "This rewrites the zone block from $file." || die "aborted"
+	local bak="/tmp/zone-before-restore-$(date +%Y%m%d-%H%M%S).bin"
+	dd if="$zone_ro" of="$bak" bs=$ZONE_BLOCK count=1 2>/dev/null
+	echo "current block saved to $bak"
+	write_block "$file" "$bak" || die "write failed"
+	echo "written and verified by readback"
+	cmd_status
+}
+
+cmd_autoconfirm() {
+	case "$1" in
+	on)
+		: > "$AUTO_FLAG" || die "cannot create $AUTO_FLAG"
+		echo "boot-time confirm enabled ($AUTO_FLAG)"
+		;;
+	off)
+		rm -f "$AUTO_FLAG"
+		echo "boot-time confirm disabled"
+		;;
+	''|status)
+		[ -e "$AUTO_FLAG" ] && echo on || echo off
+		;;
+	*) die "autoconfirm on|off" ;;
+	esac
+}
+
+# Called by /etc/init.d/stx1090-slot. Does nothing unless enabled and the
+# zone is in the post-trial state for the slot that is running now.
+cmd_boot_confirm() {
+	[ -e "$AUTO_FLAG" ] || exit 0
+	opt_yes=1
+	cmd_confirm
+}
+
+main() {
+	local cmd="${1:-status}" arg=
+
+	[ $# -gt 0 ] && shift
+	opt_yes=0
+	opt_force=0
+	opt_trial=0
+	opt_dry=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--yes|-y) opt_yes=1 ;;
+		--force) opt_force=1 ;;
+		--trial) opt_trial=1 ;;
+		--dry-run|-n) opt_dry=1 ;;
+		-*) die "unknown option $1" ;;
+		*) arg=$1 ;;
+		esac
+		shift
+	done
+
+	case "$cmd" in
+	status|switch|confirm|restore|boot-confirm|set) ;;
+	autoconfirm) cmd_autoconfirm "$arg"; exit $? ;;
+	-h|--help|help) sed -n '/^# Usage:/,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	*) die "usage: stx1090-slot [status|switch A|B [--trial] [--force] [--yes] [--dry-run]|confirm|restore FILE|autoconfirm on|off]" ;;
+	esac
+
+	board_ok || die "not a smawave,stx1090 board"
+	mkdir -p "$(dirname "$LOCK")" 2>/dev/null
+	exec 9>"$LOCK"
+	flock -n 9 || die "another stx1090-slot is running"
+	find_zone
+
+	case "$cmd" in
+	status) cmd_status ;;
+	switch|set) cmd_switch "$arg" ;;
+	confirm) cmd_confirm ;;
+	boot-confirm) cmd_boot_confirm ;;
+	restore) cmd_restore "$arg" ;;
+	esac
+}
+
+main "$@"

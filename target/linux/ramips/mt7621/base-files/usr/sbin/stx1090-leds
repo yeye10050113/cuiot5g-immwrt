@@ -1,0 +1,514 @@
+#!/bin/sh
+# STX1090 enclosure LEDs on the AW9523 gpio-leds, per the CPE user manual.
+# Brightness 1 is on (the DTS marks them active-low).
+#
+#   wifi  Wi-Fi LED. On while any mac80211 interface is up.
+#   tel   5G/4G LED. Solid on when registered. Blinks every 0.25 s while
+#         searching. Off with no SIM, a PIN/PUK lock, dial disabled, or no
+#         modem.
+#   sim-* SIG LED (RGB). One colour at a time, by signal strength:
+#         red weak, blue good, green strong, off no signal.
+#
+# The power LED is not driven. Its pin is not identified.
+# Registration and signal come from standard 3GPP AT commands, so the same
+# policy holds for Fibocom and Quectel modems.
+#
+# LEDs are written through /sys/class/leds when the kernel AW9523 driver
+# is bound. Otherwise the AW9523 is driven over i2c-dev
+# (/usr/lib/stx1090/aw9523.sh), with a software blink for tel.
+
+BLINK_MS=250
+POLL_SECS=4
+PIDFILE="${STX1090_PIDFILE:-/var/run/stx1090-leds.pid}"
+
+led_root() {
+	printf '%s\n' "${STX1090_LED_ROOT:-/sys/class/leds}"
+}
+
+net_root() {
+	printf '%s\n' "${STX1090_NET_ROOT:-/sys/class/net}"
+}
+
+board_ok() {
+	[ "${STX1090_SKIP_BOARD:-}" = 1 ] && return 0
+	. /lib/functions.sh
+	[ "$(board_name)" = "smawave,stx1090" ]
+}
+
+AW_LIB="${STX1090_AW_LIB:-/usr/lib/stx1090/aw9523.sh}"
+# shellcheck disable=SC1090
+[ -r "$AW_LIB" ] && . "$AW_LIB"
+
+# True when this LED has no sysfs node and the i2c fallback can drive it.
+use_aw() {
+	[ -e "$(led_root)/$1/brightness" ] && return 1
+	command -v aw_available >/dev/null 2>&1 || return 1
+	aw_available
+}
+
+led_trigger_none() {
+	local path="$1" trigger
+
+	[ -w "$path/trigger" ] || return 0
+	trigger=$(cat "$path/trigger" 2>/dev/null) || return 1
+	case "$trigger" in
+	*'[none]'*) ;;
+	*) echo none > "$path/trigger" || return 1 ;;
+	esac
+}
+
+write_brightness() {
+	local name="$1" value="$2" path
+
+	if use_aw "$name"; then
+		local key cur
+		key=$(printf '%s' "$name" | tr -c 'a-z0-9' '_')
+		eval "cur=\$aw_last_$key"
+		[ "$cur" = "$value" ] && return 0
+		aw_blink_stop "$name"
+		aw_set_led "$name" "$value" || return 1
+		eval "aw_last_$key=$value"
+		return 0
+	fi
+	path="$(led_root)/$name"
+	[ -w "$path/brightness" ] || return 1
+	led_trigger_none "$path" || return 1
+	echo "$value" > "$path/brightness"
+}
+
+write_blink() {
+	local name="$1" path
+
+	if use_aw "$name"; then
+		local key
+		key=$(printf '%s' "$name" | tr -c 'a-z0-9' '_')
+		eval "aw_last_$key=blink"
+		aw_blink_start "$name"
+		return $?
+	fi
+	path="$(led_root)/$name"
+	[ -w "$path/trigger" ] || return 1
+	echo timer > "$path/trigger" || return 1
+	echo "$BLINK_MS" > "$path/delay_on" || return 1
+	echo "$BLINK_MS" > "$path/delay_off" || return 1
+}
+
+iface_is_up() {
+	local flags path
+
+	path="$(net_root)/$1/flags"
+	[ -r "$path" ] || return 1
+	flags=$(tr -d '[:space:]' < "$path")
+	flags=${flags#0x}
+	flags=${flags#0X}
+	[ -n "$flags" ] || return 1
+	# IFF_UP. "Up" is the interface flag, not carrier.
+	[ $((0x$flags & 1)) -eq 1 ]
+}
+
+wifi_is_up() {
+	local dir
+
+	for dir in "$(net_root)"/*; do
+		[ -e "$dir/phy80211" ] || continue
+		iface_is_up "${dir##*/}" && return 0
+	done
+	return 1
+}
+
+update_wifi() {
+	if wifi_is_up; then
+		write_brightness wifi 1
+	else
+		write_brightness wifi 0
+	fi
+}
+
+leds_off() {
+	local name key
+
+	for name in sim-red sim-green sim-blue wifi tel; do
+		key=$(printf '%s' "$name" | tr -c 'a-z0-9' '_')
+		eval "aw_last_$key="
+		write_brightness "$name" 0 || true
+	done
+}
+
+# Reads AT text on stdin. Prints the <stat> of +<tag>: <n>,<stat>[,...].
+reg_stat() {
+	sed -n "s/^+$1: *[0-9]*, *\\([0-9]*\\).*/\\1/p" | head -n 1
+}
+
+# Classify AT+CPIN? text: ready, lock, nosim, or fail.
+classify_cpin() {
+	local text="$1"
+
+	if printf '%s\n' "$text" | grep -Eqi '^\+CPIN: *READY'; then
+		printf '%s\n' ready
+		return 0
+	fi
+	if printf '%s\n' "$text" | grep -Eqi '^\+CPIN: *(SIM +P|PH-|SIM +PIN|SIM +PUK)|ERROR: *(11|12|17|18|SIM +P)|PIN required|PUK required'; then
+		printf '%s\n' lock
+		return 0
+	fi
+	if printf '%s\n' "$text" | grep -Eqi 'ERROR: *(10|13|14|15)([^0-9]|$)|not +inserted|SIM +failure|SIM +not|no +sim'; then
+		printf '%s\n' nosim
+		return 0
+	fi
+	printf '%s\n' fail
+	return 1
+}
+
+# Classify one +CxREG stat: registered (1 home, 5 roaming), searching (2), or idle.
+classify_reg_stat() {
+	case "$1" in
+	1|5) printf '%s\n' registered ;;
+	2) printf '%s\n' searching ;;
+	*) printf '%s\n' idle ;;
+	esac
+}
+
+# Strongest RSRP in dBm from "+QRSRP: -95,-96,-,-,NR5G". Empty when none.
+parse_qrsrp() {
+	sed -n 's/^+QRSRP: *//p' | head -n 1 | tr ',' '\n' | tr -d ' \r' |
+		awk '/^-[0-9]+$/ && $1 >= -140 && $1 <= -30 { if (m == "" || $1 > m) m = $1 } END { print m }'
+}
+
+# RSRP in dBm from "+CESQ: rxlev,ber,rscp,ecno,rsrq,rsrp" (rsrp 0..97 is -141..-44).
+parse_cesq_rsrp() {
+	local idx
+
+	# LTE rsrp is field 6 (0..97 = -141..-44). On NR the module reports 255 there
+	# and gives ss_rsrp as field 8 (0..126 = -156..-31).
+	idx=$(sed -n 's/^+CESQ: *//p' | head -n 1 | tr -d ' \r' | awk -F, '{
+		if ($6 ~ /^[0-9]+$/ && $6 <= 97) print $6 - 141
+		else if ($8 ~ /^[0-9]+$/ && $8 <= 126) print $8 - 156
+	}')
+	[ -n "$idx" ] || return 0
+	printf '%s\n' "$idx"
+}
+
+parse_csq() {
+	local n
+
+	n=$(sed -n 's/^+CSQ: *\([0-9]*\),.*/\1/p' | head -n 1)
+	case "$n" in
+	''|*[!0-9]*) return 0 ;;
+	esac
+	[ "$n" -le 31 ] || return 0
+	printf '%s\n' "$n"
+}
+
+sig_color_rsrp() {
+	local dbm="$1"
+
+	[ -n "$dbm" ] || { printf '%s\n' off; return 0; }
+	if [ "$dbm" -lt -110 ]; then
+		printf '%s\n' red
+	elif [ "$dbm" -lt -95 ]; then
+		printf '%s\n' blue
+	else
+		printf '%s\n' green
+	fi
+}
+
+sig_color_csq() {
+	local n="$1"
+
+	[ -n "$n" ] || { printf '%s\n' off; return 0; }
+	if [ "$n" -lt 10 ]; then
+		printf '%s\n' red
+	elif [ "$n" -lt 18 ]; then
+		printf '%s\n' blue
+	else
+		printf '%s\n' green
+	fi
+}
+
+# Sets at_port and at_section (not a subshell, so the globals survive).
+usb_at_port() {
+	local section path port
+
+	if [ -n "${STX1090_AT_PORT:-}" ]; then
+		at_section=
+		at_port=$STX1090_AT_PORT
+		return 0
+	fi
+
+	if command -v uci >/dev/null 2>&1; then
+		for section in $(uci -q show qmodem 2>/dev/null | sed -n \
+			-e "s/^qmodem\\.\\([A-Za-z0-9_]*\\)=modem-device$/\\1/p" \
+			-e "s/^qmodem\\.\\([A-Za-z0-9_]*\\)='modem-device'$/\\1/p"); do
+			path=$(uci -q get "qmodem.${section}.path")
+			port=$(uci -q get "qmodem.${section}.at_port")
+			case "$path" in
+			*mhi*|*pci*|*PCI*) continue ;;
+			esac
+			case "$port" in
+			/dev/ttyUSB*)
+				[ -c "$port" ] || continue
+				at_section=$section
+				at_port=$port
+				return 0
+				;;
+			esac
+		done
+	fi
+	at_section=
+	[ -c /dev/ttyUSB1 ] || return 1
+	at_port=/dev/ttyUSB1
+}
+
+dial_disabled() {
+	command -v uci >/dev/null 2>&1 || return 1
+	[ "$(uci -q get qmodem.main.enable_dial 2>/dev/null)" = 0 ] && return 0
+	[ -n "$at_section" ] || return 1
+	[ "$(uci -q get "qmodem.${at_section}.enable_dial" 2>/dev/null)" = 0 ] && return 0
+	[ "$(uci -q get "qmodem.${at_section}.state" 2>/dev/null)" = disabled ] && return 0
+	return 1
+}
+
+load_at_helper() {
+	[ -r /usr/share/qmodem/modem_util.sh ] || return 1
+	# shellcheck disable=SC1091
+	. /usr/share/qmodem/modem_util.sh
+	type at 2>/dev/null | grep -q function
+}
+
+query_at() {
+	local port="$1" cmd="$2" port_key
+
+	if [ -n "${STX1090_AT_CMD:-}" ]; then
+		"$STX1090_AT_CMD" "$port" "$cmd" | tr -d '\r'
+		return 0
+	fi
+	if type at 2>/dev/null | grep -q function; then
+		# Inherited by qmodem's at() subshell. Prefix assignment is not
+		# applied to functions by ash.
+		options="-t 3"
+		at "$port" "$cmd" | tr -d '\r'
+		return 0
+	fi
+	port_key=$(printf '%s' "$port" | tr -c 'A-Za-z0-9_' '_')
+	mkdir -p /var/lock
+	(
+		flock -w 2 9 || exit 1
+		if [ "$(uci -q get qmodem.main.at_tool 2>/dev/null)" = 1 ] &&
+			command -v sms_tool_q >/dev/null 2>&1; then
+			sms_tool_q -t 3 -d "$port" at "$cmd"
+		else
+			tom_modem -d "$port" -o a -c "$cmd" -t 3
+		fi
+	) 9>"/var/lock/qmodem-at-${port_key}.lock" | tr -d '\r'
+}
+
+# Sets reg_now to registered, searching, or idle.
+query_registration() {
+	local port="$1" tag text stat cls
+
+	reg_now=idle
+	for tag in C5GREG CEREG CGREG; do
+		text=$(query_at "$port" "AT+$tag?") || text=
+		stat=$(printf '%s\n' "$text" | reg_stat "$tag")
+		[ -n "$stat" ] || continue
+		cls=$(classify_reg_stat "$stat")
+		case "$cls" in
+		registered)
+			reg_now=registered
+			return 0
+			;;
+		searching) reg_now=searching ;;
+		esac
+	done
+}
+
+# Prints red, blue, green, or off.
+query_signal() {
+	local port="$1" text dbm n
+
+	text=$(query_at "$port" 'AT+QRSRP') || text=
+	dbm=$(printf '%s\n' "$text" | parse_qrsrp)
+	if [ -z "$dbm" ]; then
+		text=$(query_at "$port" 'AT+CESQ') || text=
+		dbm=$(printf '%s\n' "$text" | parse_cesq_rsrp)
+	fi
+	if [ -n "$dbm" ]; then
+		sig_color_rsrp "$dbm"
+		return 0
+	fi
+	text=$(query_at "$port" 'AT+CSQ') || text=
+	n=$(printf '%s\n' "$text" | parse_csq)
+	sig_color_csq "$n"
+}
+
+# Sets tel_want (on|blink|off) and sig_want (off|red|blue|green).
+# Returns 1 when the modem gave no usable answer.
+read_modem() {
+	local port text sim
+
+	tel_want=off
+	sig_want=off
+	at_section=
+	at_port=
+	usb_at_port || return 2
+	port=$at_port
+	text=$(query_at "$port" 'AT+CPIN?') || text=
+	sim=$(classify_cpin "$text") || sim=fail
+	[ "$sim" = fail ] && return 1
+
+	sig_want=$(query_signal "$port")
+	[ "$sim" = ready ] || return 0
+	dial_disabled && return 0
+
+	query_registration "$port"
+	case "$reg_now" in
+	registered) tel_want=on ;;
+	searching) tel_want=blink ;;
+	esac
+	return 0
+}
+
+set_tel() {
+	local mode="$1"
+
+	[ "$mode" = "$tel_now" ] && return 0
+	case "$mode" in
+	on) write_brightness tel 1 || return 1 ;;
+	off) write_brightness tel 0 || return 1 ;;
+	blink) write_blink tel || return 1 ;;
+	*) return 1 ;;
+	esac
+	tel_now=$mode
+}
+
+set_sig() {
+	local color="$1" name
+
+	case "$color" in
+	off|red|green|blue) ;;
+	*) return 1 ;;
+	esac
+	[ "$color" = "$sig_now" ] && return 0
+	for name in red green blue; do
+		[ "$name" = "$color" ] || write_brightness "sim-$name" 0 || true
+	done
+	[ "$color" = off ] || write_brightness "sim-$color" 1 || return 1
+	sig_now=$color
+}
+
+update_modem() {
+	local rc
+
+	read_modem
+	rc=$?
+	case "$rc" in
+	0)
+		miss=0
+		;;
+	2)
+		# No USB AT port: the modem is not there.
+		miss=0
+		;;
+	*)
+		miss=$((miss + 1))
+		# Hold the last state across a short AT stall. After five
+		# misses the modem is treated as not answering.
+		if [ "$miss" -lt 5 ] && [ -n "$tel_now" ]; then
+			return 0
+		fi
+		tel_want=off
+		sig_want=off
+		;;
+	esac
+	set_tel "$tel_want"
+	set_sig "$sig_want"
+}
+
+wake_daemon() {
+	local pid
+
+	[ -r "$PIDFILE" ] || return 0
+	pid=$(cat "$PIDFILE" 2>/dev/null)
+	[ -n "$pid" ] && kill -USR1 "$pid" 2>/dev/null
+	return 0
+}
+
+run_daemon() {
+	local ticks=0
+
+	tel_now=
+	sig_now=
+	miss=0
+	at_section=
+	echo $$ > "$PIDFILE"
+	trap 'ticks=0' USR1
+	load_at_helper || true
+	while true; do
+		update_wifi || true
+		if [ "$ticks" -le 0 ]; then
+			update_modem || true
+			ticks=$((POLL_SECS / 2))
+		fi
+		ticks=$((ticks - 1))
+		sleep 2
+	done
+}
+
+case "${1:-}" in
+classify-cpin)
+	classify_cpin "$(cat)"
+	exit $?
+	;;
+classify-reg)
+	reg_stat "${2:?tag}" | { read -r s; classify_reg_stat "$s"; }
+	exit 0
+	;;
+sig-rsrp)
+	sig_color_rsrp "$2"
+	exit 0
+	;;
+sig-csq)
+	sig_color_csq "$2"
+	exit 0
+	;;
+parse-qrsrp)
+	parse_qrsrp
+	exit 0
+	;;
+parse-cesq)
+	parse_cesq_rsrp
+	exit 0
+	;;
+parse-csq)
+	parse_csq
+	exit 0
+	;;
+esac
+
+board_ok || exit 0
+
+case "${1:-run}" in
+run)
+	trap 'rm -f "$PIDFILE"; leds_off; exit 0' TERM INT
+	run_daemon
+	;;
+links)
+	update_wifi
+	wake_daemon
+	;;
+once)
+	tel_now=
+	sig_now=
+	miss=0
+	update_wifi || true
+	update_modem
+	printf 'tel=%s sig=%s\n' "$tel_want" "$sig_want"
+	;;
+off)
+	leds_off
+	;;
+*)
+	echo "usage: stx1090-leds [run|links|once|off]" >&2
+	exit 1
+	;;
+esac

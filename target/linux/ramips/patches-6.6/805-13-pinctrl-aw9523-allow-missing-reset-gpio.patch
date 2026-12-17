@@ -1,0 +1,28 @@
+--- a/drivers/pinctrl/pinctrl-aw9523.c
++++ b/drivers/pinctrl/pinctrl-aw9523.c
+@@ -717,6 +717,9 @@
+ 	if (ret == 0)
+ 		goto done;
+ 
++	if (!awi->reset_gpio)
++		return ret;
++
+ 	dev_dbg(awi->dev, "Cannot execute soft reset: trying hard reset\n");
+ 	ret = gpiod_direction_output(awi->reset_gpio, 0);
+ 	if (ret)
+@@ -963,10 +966,12 @@
+ 	i2c_set_clientdata(client, awi);
+ 
+ 	awi->dev = dev;
+-	awi->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
++	awi->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
+ 	if (IS_ERR(awi->reset_gpio))
+-		return PTR_ERR(awi->reset_gpio);
+-	gpiod_set_consumer_name(awi->reset_gpio, "aw9523 reset");
++		return dev_err_probe(dev, PTR_ERR(awi->reset_gpio),
++				     "Cannot get reset GPIO\n");
++	if (awi->reset_gpio)
++		gpiod_set_consumer_name(awi->reset_gpio, "aw9523 reset");
+ 
+ 	awi->regmap = devm_regmap_init_i2c(client, &aw9523_regmap);
+ 	if (IS_ERR(awi->regmap))

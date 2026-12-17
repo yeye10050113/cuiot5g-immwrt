@@ -1,0 +1,35 @@
+#!/bin/sh
+# Live diag: with the FM650 (2cb7) at SuperSpeed on the xhci-mtk root hub,
+# the host controller died 20-28 s after enumeration ("HC died") while
+# QModem probed the ports. At high speed it stays stable. Disable the
+# SuperSpeed root port as soon as an FM650 shows up there so it
+# re-enumerates on the high-speed root hub. Other vendors are not touched.
+# The port stays disabled until reboot or:
+#   echo 0 > /sys/bus/usb/devices/usbN/N-0:1.0/usbN-port1/disable
+
+[ "$ACTION" = add ] || exit 0
+[ "$DEVTYPE" = usb_device ] || exit 0
+case "$PRODUCT" in
+2cb7/*) ;;
+*) exit 0 ;;
+esac
+
+. /lib/functions.sh
+[ "$(board_name)" = "smawave,stx1090" ] || exit 0
+
+dev="${DEVPATH##*/}"
+case "$dev" in
+[0-9]*-[0-9]) ;;
+*) exit 0 ;;
+esac
+
+bus="${dev%%-*}"
+port="${dev#*-}"
+sys="/sys/bus/usb/devices/$dev"
+speed=$(cat "$sys/speed" 2>/dev/null)
+[ "$speed" = 5000 ] || exit 0
+
+ctl="/sys/bus/usb/devices/usb$bus/$bus-0:1.0/usb$bus-port$port/disable"
+[ -w "$ctl" ] || exit 0
+logger -t stx1090-usb "FM650 $PRODUCT at SuperSpeed on $dev: disabling the port to force high speed"
+echo 1 > "$ctl"

@@ -1,0 +1,16 @@
+{
+	"luci-app-stx1090-slot": {
+		"description": "STX1090 A/B slot switch",
+		"read": {
+			"ubus": {
+				"stx1090-slot": [ "status", "preview" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"stx1090-slot": [ "switch", "confirm" ],
+				"system": [ "reboot" ]
+			}
+		}
+	}
+}

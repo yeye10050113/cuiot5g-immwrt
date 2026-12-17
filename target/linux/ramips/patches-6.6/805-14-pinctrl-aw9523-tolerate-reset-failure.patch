@@ -1,0 +1,112 @@
+--- a/drivers/pinctrl/pinctrl-aw9523.c	2026-12-17 11:59:28.266233552 +0800
++++ b/drivers/pinctrl/pinctrl-aw9523.c	2026-12-17 12:11:29.887978749 +0800
+@@ -705,7 +705,7 @@
+ static int aw9523_drive_reset_gpio(struct aw9523 *awi)
+ {
+ 	unsigned int chip_id;
+-	int ret;
++	int ret, retries;
+ 
+ 	/*
+ 	 * If the chip is already configured for any reason, then we
+@@ -717,8 +717,14 @@
+ 	if (ret == 0)
+ 		goto done;
+ 
+-	if (!awi->reset_gpio)
+-		return ret;
++	dev_warn(awi->dev, "Soft reset write failed: %d\n", ret);
++	if (!awi->reset_gpio) {
++		/*
++		 * Boards without a reset line: the chip is usually still
++		 * usable, so go on and let the chip ID decide.
++		 */
++		goto done;
++	}
+ 
+ 	dev_dbg(awi->dev, "Cannot execute soft reset: trying hard reset\n");
+ 	ret = gpiod_direction_output(awi->reset_gpio, 0);
+@@ -736,8 +742,13 @@
+ 	usleep_range(AW9523_HW_RESET_RECOVERY_US,
+ 		     AW9523_HW_RESET_RECOVERY_US + 1);
+ 
+-	/* Check the ChipID */
+-	ret = regmap_read(awi->regmap, AW9523_REG_CHIPID, &chip_id);
++	/* Check the ChipID, the chip can take a moment after the reset */
++	for (retries = 0; retries < 5; retries++) {
++		ret = regmap_read(awi->regmap, AW9523_REG_CHIPID, &chip_id);
++		if (!ret)
++			break;
++		usleep_range(1000, 2000);
++	}
+ 	if (ret) {
+ 		dev_err(awi->dev, "Cannot read Chip ID: %d\n", ret);
+ 		return ret;
+@@ -912,40 +923,58 @@
+ 
+ 	/* Set all pins as GPIO */
+ 	ret = regmap_write(awi->regmap, AW9523_REG_PORT_MODE(0), U8_MAX);
+-	if (ret)
++	if (ret) {
++		dev_err(awi->dev, "hw init step failed: %d (line %d)\n", ret, __LINE__);
+ 		return ret;
++	}
+ 	ret = regmap_write(awi->regmap, AW9523_REG_PORT_MODE(p1_pin), U8_MAX);
+-	if (ret)
++	if (ret) {
++		dev_err(awi->dev, "hw init step failed: %d (line %d)\n", ret, __LINE__);
+ 		return ret;
++	}
+ 
+ 	/* Set Open-Drain mode on Port 0 (Port 1 is always P-P) */
+ 	ret = regmap_write(awi->regmap, AW9523_REG_GCR, 0);
+-	if (ret)
++	if (ret) {
++		dev_err(awi->dev, "hw init step failed: %d (line %d)\n", ret, __LINE__);
+ 		return ret;
++	}
+ 
+ 	/* Set all pins as inputs */
+ 	ret = regmap_write(awi->regmap, AW9523_REG_CONF_STATE(0), U8_MAX);
+-	if (ret)
++	if (ret) {
++		dev_err(awi->dev, "hw init step failed: %d (line %d)\n", ret, __LINE__);
+ 		return ret;
++	}
+ 	ret = regmap_write(awi->regmap, AW9523_REG_CONF_STATE(p1_pin), U8_MAX);
+-	if (ret)
++	if (ret) {
++		dev_err(awi->dev, "hw init step failed: %d (line %d)\n", ret, __LINE__);
+ 		return ret;
++	}
+ 
+ 	/* Disable all interrupts to avoid unreasoned wakeups */
+ 	ret = regmap_write(awi->regmap, AW9523_REG_INTR_DIS(0), U8_MAX);
+-	if (ret)
++	if (ret) {
++		dev_err(awi->dev, "hw init step failed: %d (line %d)\n", ret, __LINE__);
+ 		return ret;
++	}
+ 	ret = regmap_write(awi->regmap, AW9523_REG_INTR_DIS(p1_pin), U8_MAX);
+-	if (ret)
++	if (ret) {
++		dev_err(awi->dev, "hw init step failed: %d (line %d)\n", ret, __LINE__);
+ 		return ret;
++	}
+ 
+ 	/* Clear setup-generated interrupts by performing a port state read */
+ 	ret = aw9523_get_port_state(awi->regmap, 0, 0, &val);
+-	if (ret)
++	if (ret) {
++		dev_err(awi->dev, "hw init step failed: %d (line %d)\n", ret, __LINE__);
+ 		return ret;
++	}
+ 	ret = aw9523_get_port_state(awi->regmap, p1_pin, 0, &val);
+-	if (ret)
++	if (ret) {
++		dev_err(awi->dev, "hw init step failed: %d (line %d)\n", ret, __LINE__);
+ 		return ret;
++	}
+ 
+ 	/* Everything went fine: activate and reinitialize register cache */
+ 	regcache_cache_bypass(awi->regmap, false);
