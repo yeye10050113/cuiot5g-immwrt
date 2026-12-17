@@ -49,6 +49,7 @@
 | `.../base-files/usr/share/{rpcd,luci}/...`、`www/luci-static/resources/view/stx1090/slot.js` | LuCI「系统 → A/B 槽位切换」 |
 | `.../base-files/etc/uci-defaults/99-smawave-stx1090` | 只在本机型上选 Argon 主题 |
 | `.../base-files/etc/uci-defaults/99-zz-stx1090-qmodem` | QModem 的探测延迟 / 重试参数（FM650 枚举慢） |
+| `stx1090/patches/qmodem-modem_dial-fibocom-gtrndis-dialfix.patch` | 对 `feeds/qmodem` 的 `modem_dial.sh` 补丁（feed 不在本仓库，构建前需手动 `git apply`），见下文「QModem 拨号修复」 |
 | `feeds.conf.default` | 增加 `qmodem` feed：`https://github.com/FUjr/QModem.git;main`（未固定提交） |
 | `stx1090/stx1090.diffconfig` | 当前使用的最小 `.config`（`make defconfig` 展开） |
 
@@ -137,6 +138,24 @@ make -j"$(nproc)"
 | `rootfs0.bin` | `immortalwrt-ramips-mt7621-smawave_stx1090-squashfs-rootfs-leds-sig-ttyd-next-aw9523fix-slot-luci3.bin` | 11010048 | `87ec7313cf3d4199c38b4db845dd135178da284906126b6072ab654e8bd712af` |
 
 这对镜像包含 `stx1090-slot`、LuCI A/B 页面和 SIG 灯修复，**尚未刷到设备上测试**。更早的几版（aw9523、aw9523fix、modemrst、slot、luci、luci2）也在该目录里，文件名和大小可对照 `sha256sums*`。
+
+最新 rootfs（含 QModem 拨号修复，内核仍用上面的 `linux0.bin`）：
+
+| U-Boot 名 | 构建机文件 | 大小（字节） | SHA-256 |
+| --- | --- | ---: | --- |
+| `rootfs0.bin` | `immortalwrt-ramips-mt7621-smawave_stx1090-squashfs-rootfs-leds-sig-ttyd-next-aw9523fix-slot-luci3-dialfix.bin` | 11010048 | `ab070ab76e1078a4b1329ac9b5f2a08216138c58bdcd86286048707df0815cea` |
+
+校验值文件：`sha256sums.slot-luci3-dialfix`。该镜像同样**尚未在设备上验证**。
+
+### QModem 拨号修复（dialfix）
+
+`feeds/qmodem` 不在本仓库里。修改的是 `application/qmodem/files/usr/share/qmodem/modem_dial.sh`，补丁保存为 `stx1090/patches/qmodem-modem_dial-fibocom-gtrndis-dialfix.patch`（基于 feed 提交 `cf4185d`）：
+
+- 新增 `ensure_fibocom_gtrndis`：Fibocom 的 NCM/ECM/RNDIS 模式下，PDP 有地址但 `AT+GTRNDIS?` 变成 0，或 `usb0` 没有 carrier 时，重新拨号；carrier 正常但接口没起来时执行 `ifup`。
+- `at_dial` 在发出 GTRNDIS 后等 3 秒，等 `usb0` carrier 出现。
+- `ipv4v6` 时 IPv6 一直起不来，监控循环不再空转（改为 `sleep 15`）。
+
+复现构建：`cd feeds/qmodem && git apply ../../stx1090/patches/qmodem-modem_dial-fibocom-gtrndis-dialfix.patch`。
 
 ---
 

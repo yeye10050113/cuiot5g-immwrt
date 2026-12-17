@@ -1,0 +1,92 @@
+diff --git a/application/qmodem/files/usr/share/qmodem/modem_dial.sh b/application/qmodem/files/usr/share/qmodem/modem_dial.sh
+index 307b6ca..3a7fdf7 100755
+--- a/application/qmodem/files/usr/share/qmodem/modem_dial.sh
++++ b/application/qmodem/files/usr/share/qmodem/modem_dial.sh
+@@ -1474,6 +1474,12 @@ at_dial()
+             [ -n "$ppp_auth_command" ] && cmd_dial_command "${at_port}" "$ppp_auth_command"
+             [ -n "$nat_cfg" ] && cmd_dial_command "${at_port}" "$nat_cfg"
+ 			cmd_dial_command "${at_port}" "$at_command"
++			# Fibocom NCM/ECM/RNDIS: GTRNDIS needs a beat before usb0 carrier is up.
++			if [ "$manufacturer" = "fibocom" ]; then
++				case "$driver" in
++					ncm|ecm|rndis) sleep 3 ;;
++				esac
++			fi
+ 		 	;;
+ 	esac
+ }
+@@ -1760,6 +1766,44 @@ check_logfile_line()
+     fi
+ }
+ 
++# Fibocom NCM/ECM/RNDIS: PDP (CGPADDR) can stay up while AT+GTRNDIS drops to 0.
++# Monitor used to treat any PDP IP as healthy and never re-issue GTRNDIS, so usb0
++# lost carrier and LAN had no default route even though LuCI said connected.
++ensure_fibocom_gtrndis()
++{
++    case "$manufacturer:$driver" in
++        fibocom:ncm|fibocom:ecm|fibocom:rndis) ;;
++        *) return 0 ;;
++    esac
++
++    local netdev gtr carrier iface_up
++    netdev=$(uci -q get "network.${interface_name}.device")
++    [ -n "$netdev" ] || netdev="$network"
++    [ -n "$netdev" ] || return 0
++
++    gtr=$(cmd_dial_command "$at_port" "AT+GTRNDIS?" | tr -d '\r' | grep "+GTRNDIS:" | head -n 1)
++    # Only treat an explicit disabled status as failure. Empty/error responses
++    # fall through to the carrier check so we do not thrash the AT port.
++    if echo "$gtr" | grep -qE '\+GTRNDIS:[[:space:]]*0([^0-9]|$)'; then
++        m_debug "GTRNDIS off while PDP has IP ($gtr), will re-dial"
++        return 1
++    fi
++
++    carrier=0
++    [ -e "/sys/class/net/${netdev}/carrier" ] && carrier=$(cat "/sys/class/net/${netdev}/carrier" 2>/dev/null || echo 0)
++    if [ "$carrier" != "1" ]; then
++        m_debug "host ${netdev} carrier=${carrier} while PDP has IP, will re-dial GTRNDIS"
++        return 1
++    fi
++
++    iface_up=$(ubus call "network.interface.${interface_name}" status 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null || echo false)
++    if [ "$iface_up" != "true" ]; then
++        m_debug "interface ${interface_name} down with carrier, ifup"
++        ifup "$interface_name" 2>/dev/null
++    fi
++    return 0
++}
++
+ unexpected_response_count=0
+ at_dial_monitor()
+ {
+@@ -1804,6 +1848,15 @@ at_dial_monitor()
+                 sleep 5
+                 ;;
+             *)
++                if ! ensure_fibocom_gtrndis; then
++                    at_dial
++                    # FM650 needs a few seconds after GTRNDIS=1 before carrier appears.
++                    sleep 8
++                    ifup "$interface_name" 2>/dev/null
++                    sleep 7
++                    check_logfile_line
++                    continue
++                fi
+                 if [ "$ipv4" != "$ipv4_cache" ] || [ "$ipv6" != "$ipv6_cache" ]; then
+                     handle_ip_change
+                     ipv4_cache=$ipv4
+@@ -1814,7 +1867,12 @@ at_dial_monitor()
+                 if [ "$pdp_type" = "ipv4v6" ]; then
+                     local ifup_time=$(ubus call network.interface.$interface6_name status 2>/dev/null | jsonfilter -e '@.uptime' 2>/dev/null || echo 0)
+                     local origin_device=$(uci -q get network.$interface_name.device 2>/dev/null || echo "")
+-                    [ "$ifup_time" -lt 5 ] && continue
++                    # IPv6 may never come up (CGPADDR v6 empty / dhcpv6 fail); do not busy-loop.
++                    if [ -z "$ifup_time" ] || [ "$ifup_time" -lt 5 ]; then
++                        sleep 15
++                        check_logfile_line
++                        continue
++                    fi
+                     rdisc6 $origin_device &
+                     ndisc6 fe80::1 $origin_device &
+                 fi
